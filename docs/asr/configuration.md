@@ -127,8 +127,8 @@ language model, lexicon, and audio domain.
 Per-request word boosting biases recognition toward names, jargon, and other
 caller-supplied phrases. Use `RecognitionConfig.speech_contexts` in gRPC, the
 `speech_contexts` HTTP/realtime field, or `--speech-context` in the CLI. HTTP
-`prompt` supplies one phrase with boost 10. Flashlight CTC and cache-aware RNNT
-support boosting; greedy CTC without an LM and Parakeet TDT ignore it.
+`prompt` supplies one phrase with boost 10. Flashlight CTC, cache-aware RNNT and
+Parakeet TDT support boosting; greedy CTC without an LM ignores it.
 
 **Tokenizer (CTC and RNNT):** boosting requires the SentencePiece tokenizer
 embedded in current GGUFs. Reconvert older GGUFs with `convert_model.py`, or
@@ -167,6 +167,13 @@ riva_streaming_asr_client --riva_uri=localhost:50051 \
     --audio_file=audio.wav --language_code=en-US \
     --boosted_words="Kowalczyk,Nemotron" --boosted_words_score=3.0
 ```
+
+**Parakeet TDT (greedy)** - the same mechanism and settings as cache-aware
+RNNT. Blank and the duration are decided on the unboosted joint; when a step
+emits a token, a second, biased pass over the token classes picks which one.
+Use lower scores than for RNNT: with Parakeet TDT 0.6B v2 and an 82-phrase
+list, scores of 0.5-1.5 worked, and from about 2 boosted phrases started
+replacing words that were said.
 
 ## VAD feature masking
 

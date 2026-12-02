@@ -7,14 +7,14 @@ helps choose the right mechanism; the exact keys and defaults are in
 ## Feature matrix
 
 Support depends mostly on the head type. Word boosting works on CTC with the
-Flashlight LM decoder and on cache-aware RNNT; postprocessing and diarization
-are head-independent.
+Flashlight LM decoder, on cache-aware RNNT and on Parakeet TDT; postprocessing
+and diarization are head-independent.
 
 | Model | Languages | Word boosting | VAD masking | Endpointing | Profanity | ITN | Auto punctuation | Language metadata | Diarization |
 |---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
 | [Nemotron 3.5 0.6B](models.md#nemotron-35-06b-multilingual-prompt-conditioned-rnnt) | 40+ | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
 | [Nemotron-Speech 0.6B](models.md#nemotron-speech-streaming-06b-cache-aware-rnnt) | en | Yes | Yes | Yes | Yes | Yes | Yes | No | Yes |
-| [Parakeet TDT 0.6B v3](models.md#parakeet-tdt-06b-v3-multilingual-offline-transducer) | 25 | No | No | No | Yes | Yes | Yes | No | Yes |
+| [Parakeet TDT 0.6B v3](models.md#parakeet-tdt-06b-v3-multilingual-offline-transducer) | 25 | Yes | No | No | Yes | Yes | Yes | No | Yes |
 | [Parakeet CTC 1.1B](models.md#parakeet-ctc-11b-offline--buffered-streaming) | en | Yes | Yes | Yes | Yes | Yes | Yes | No | Yes |
 
 ## Request-time options
