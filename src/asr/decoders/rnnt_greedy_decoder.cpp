@@ -44,6 +44,75 @@ is_class_hint(const std::string& s) {
 }
 }  // namespace
 
+namespace {
+// Builds `tree` from the request's speech_contexts, mirroring riva's
+// parse_riva_speech_contexts: collect every phrase (skipping class hints like
+// "$NAME"), tokenize with the model's tokenizer, build the tree with a fixed
+// per-token context_score of 1.0, and fold the request's boost into the fusion
+// alpha (clamped to [0.1, max_boost]). The single max boost across the request
+// drives one alpha for all phrases. Returns whether boosting is on.
+bool
+build_bias_tree(
+    RnntEngine* engine, const AsrRequestOptions& opts, float alpha_cfg, float depth_scaling,
+    double max_boost_cfg, ContextBiasingTree& tree, float& eff_alpha) {
+    eff_alpha = 1.0f;
+    tree.clear();
+    if (opts.speech_contexts.empty() || alpha_cfg <= 0.0f)
+        return false;
+
+    std::vector<std::vector<int>> phrases;
+    float max_boost = 0.0f;
+    for (const auto& sc : opts.speech_contexts) {
+        if (sc.boost > 0.0f)
+            max_boost = std::max(max_boost, sc.boost);
+        for (const auto& phrase : sc.phrases) {
+            if (is_class_hint(phrase))
+                continue;
+            std::vector<int> ids = engine->encode_phrase(phrase);
+            if (ids.empty())
+                continue;
+            phrases.push_back(std::move(ids));
+        }
+    }
+    if (phrases.empty()) {
+        static std::atomic<bool> warned{false};
+        if (!warned.exchange(true))
+            std::fprintf(
+                stderr,
+                "[asr] RNNT word boosting requested but no phrases could be tokenized "
+                "(no embedded SentencePiece tokenizer in the GGUF?); boosting disabled.\n");
+        return false;
+    }
+
+    const float req_alpha =
+        (max_boost > 0.0f)
+            ? std::max(0.1f, std::min(max_boost, static_cast<float>(max_boost_cfg)))
+            : 1.0f;
+    eff_alpha = alpha_cfg * req_alpha;
+
+    const std::vector<float> scores(phrases.size(), 1.0f);  // context_score = 1.0, as in riva
+    tree.build(phrases, scores, depth_scaling);
+    return !tree.empty();
+}
+
+// Fills `bias` (vocab_size) with the boost for each non-blank token from tree
+// state `node`, and excludes blank, for the second, blank-excluded argmax pass.
+// A uniform backoff base on every non-blank token cannot change the ranking,
+// so only the per-token deltas from the match state are applied.
+void
+fill_step_bias(
+    const ContextBiasingTree& tree, int node, float alpha, int vocab_size, int blank_id,
+    std::vector<float>& bias) {
+    const ContextBiasingTree::StepBoost sb = tree.step_boost(node);
+    bias.assign(static_cast<size_t>(vocab_size), 0.0f);
+    for (const auto& sp : sb.specials) {
+        if (sp.first != blank_id && sp.first >= 0 && sp.first < vocab_size)
+            bias[static_cast<size_t>(sp.first)] += alpha * (sp.second - sb.base);
+    }
+    bias[static_cast<size_t>(blank_id)] = -1e30f;  // exclude blank
+}
+}  // namespace
+
 // ===========================================================================
 // RnntGreedyDecoder
 // ===========================================================================
@@ -57,51 +126,10 @@ RnntGreedyDecoder::RnntGreedyDecoder(RnntEngine* engine, const DecoderConfig& cf
 void
 RnntGreedyDecoder::set_request_options(const AsrRequestOptions& opts) {
     set_compute_timestamps(opts.needs_word_timings());
-    bias_on_ = false;
     bias_node_ = ContextBiasingTree::kRoot;
-    bias_eff_alpha_ = 1.0f;
-    bias_tree_.clear();
-    if (opts.speech_contexts.empty() || bias_alpha_cfg_ <= 0.0f)
-        return;
-
-    // Mirror riva's parse_riva_speech_contexts: collect every phrase (skipping
-    // class hints like "$NAME"), tokenize with the model's tokenizer, build the
-    // tree with a fixed per-token context_score of 1.0, and fold the request's
-    // boost into the fusion alpha (clamped to [0.1, max_boost]). The single
-    // max boost across the request drives one alpha for all phrases.
-    std::vector<std::vector<int>> phrases;
-    float max_boost = 0.0f;
-    for (const auto& sc : opts.speech_contexts) {
-        if (sc.boost > 0.0f)
-            max_boost = std::max(max_boost, sc.boost);
-        for (const auto& phrase : sc.phrases) {
-            if (is_class_hint(phrase))
-                continue;
-            std::vector<int> ids = engine_->encode_phrase(phrase);
-            if (ids.empty())
-                continue;
-            phrases.push_back(std::move(ids));
-        }
-    }
-    if (phrases.empty()) {
-        static std::atomic<bool> warned{false};
-        if (!warned.exchange(true))
-            std::fprintf(
-                stderr,
-                "[asr] RNNT word boosting requested but no phrases could be tokenized "
-                "(no embedded SentencePiece tokenizer in the GGUF?); boosting disabled.\n");
-        return;
-    }
-
-    const float req_alpha =
-        (max_boost > 0.0f)
-            ? std::max(0.1f, std::min(max_boost, static_cast<float>(bias_max_boost_)))
-            : 1.0f;
-    bias_eff_alpha_ = bias_alpha_cfg_ * req_alpha;
-
-    const std::vector<float> scores(phrases.size(), 1.0f);  // context_score = 1.0, as in riva
-    bias_tree_.build(phrases, scores, bias_depth_scaling_);
-    bias_on_ = !bias_tree_.empty();
+    bias_on_ = build_bias_tree(
+        engine_, opts, bias_alpha_cfg_, bias_depth_scaling_, bias_max_boost_, bias_tree_,
+        bias_eff_alpha_);
 }
 
 void
@@ -254,14 +282,8 @@ RnntGreedyDecoder::step_impl(
             // current match state are applied. Valid for the whole speculative
             // frame run: the match state only changes on a non-blank commit,
             // which starts a fresh round.
-            const ContextBiasingTree::StepBoost sb = bias_tree_.step_boost(bias_node_);
-            bias_scratch_.assign(static_cast<size_t>(cfg.vocab_size), 0.0f);
-            for (const auto& sp : sb.specials) {
-                if (sp.first != blank_id && sp.first >= 0 && sp.first < cfg.vocab_size)
-                    bias_scratch_[static_cast<size_t>(sp.first)] +=
-                        bias_eff_alpha_ * (sp.second - sb.base);
-            }
-            bias_scratch_[static_cast<size_t>(blank_id)] = -1e30f;  // exclude blank
+            fill_step_bias(
+                bias_tree_, bias_node_, bias_eff_alpha_, cfg.vocab_size, blank_id, bias_scratch_);
             boost_bias = bias_scratch_.data();
         }
         bool joint_complete = false;
@@ -356,10 +378,22 @@ RnntGreedyDecoder::step_impl(
     return emitted;
 }
 
-TdtGreedyDecoder::TdtGreedyDecoder(RnntEngine* engine) : engine_(engine) {
+TdtGreedyDecoder::TdtGreedyDecoder(RnntEngine* engine, const DecoderConfig& cfg)
+    : engine_(engine), bias_alpha_cfg_(static_cast<float>(cfg.boosting_tree_alpha)),
+      bias_depth_scaling_(static_cast<float>(cfg.boosting_depth_scaling)),
+      bias_max_boost_(cfg.boosting_max_boost) {
     if (!engine_ || !engine_->rnnt_config().is_tdt())
         throw std::invalid_argument("TdtGreedyDecoder requires TDT durations");
     reset();
+}
+
+void
+TdtGreedyDecoder::set_request_options(const AsrRequestOptions& opts) {
+    set_compute_timestamps(opts.needs_word_timings());
+    bias_node_ = ContextBiasingTree::kRoot;
+    bias_on_ = build_bias_tree(
+        engine_, opts, bias_alpha_cfg_, bias_depth_scaling_, bias_max_boost_, bias_tree_,
+        bias_eff_alpha_);
 }
 
 void
@@ -379,6 +413,7 @@ TdtGreedyDecoder::reset() {
     words_.clear();
     cur_open_ = false;
     cur_ = WordTiming{};
+    bias_node_ = ContextBiasingTree::kRoot;
 }
 
 void
@@ -387,6 +422,7 @@ TdtGreedyDecoder::reset_utterance() {
     words_.clear();
     cur_open_ = false;
     cur_ = WordTiming{};
+    bias_node_ = ContextBiasingTree::kRoot;
 }
 
 void
@@ -450,6 +486,23 @@ TdtGreedyDecoder::step(const float* enc_out, int d_model, int T, int64_t frame_o
             if (token == cfg.blank_id && skip == 0)
                 skip = 1;
 
+            // Boosting re-ranks only which non-blank token is emitted; the
+            // predictor is current here, so the biased pass reuses it.
+            if (token != cfg.blank_id && bias_on_) {
+                fill_step_bias(
+                    bias_tree_, bias_node_, bias_eff_alpha_, cfg.vocab_size, cfg.blank_id,
+                    bias_scratch_);
+                int32_t boosted = cfg.blank_id;
+                int32_t unused_duration = 0;
+                engine_->joint_tdt_argmax(
+                    *stream_state_, enc_out + static_cast<size_t>(t) * d_model, d_model, 1,
+                    &boosted, &unused_duration, bias_scratch_.data());
+                ++stats_.joint_calls;
+                ++stats_.joint_frames;
+                if (boosted != cfg.blank_id)
+                    token = boosted;
+            }
+
             if (token != cfg.blank_id) {
                 emitted.push_back(token);
                 ++stats_.emitted_tokens;
@@ -470,6 +523,8 @@ TdtGreedyDecoder::step(const float* enc_out, int d_model, int T, int64_t frame_o
                 prev_token_ = token;
                 active_bank_ ^= 1;
                 predictor_valid_ = false;
+                if (bias_on_)
+                    bias_node_ = bias_tree_.advance(bias_node_, token);
             }
 
             ++symbols_added;

@@ -1963,7 +1963,7 @@ RnntModel::predict_and_joint_rnnt_argmax_device(
 void
 RnntModel::joint_tdt_argmax(
     RnntStreamState& stream_state, const float* enc_proj, int joint_dim, int T, int32_t* token_ids,
-    int32_t* duration_ids) {
+    int32_t* duration_ids, const float* logit_bias) {
     if (!rnnt_cfg_.is_tdt())
         throw std::runtime_error("joint_tdt_argmax called for a non-TDT model");
     auto* state = dynamic_cast<RnntDecoderState*>(&stream_state);
@@ -1972,7 +1972,7 @@ RnntModel::joint_tdt_argmax(
     if (joint_dim != rnnt_cfg_.joint_dim || T <= 0)
         throw std::runtime_error("joint_tdt_argmax: invalid projected encoder shape");
     auto result = decoder_batchers_->joint(
-        state->slot, enc_proj, T, nullptr, rnnt_cfg_.vocab_size,
+        state->slot, enc_proj, T, logit_bias, rnnt_cfg_.vocab_size,
         admitted_decode_steps_.load(std::memory_order_acquire));
     if (result.durations.size() != result.tokens.size())
         throw std::runtime_error("TDT joint did not return duration argmax values");
@@ -2004,7 +2004,7 @@ RnntModel::predict_and_joint_tdt_argmax(
 std::unique_ptr<Decoder>
 RnntModel::make_transducer_decoder(const DecoderConfig& cfg) {
     if (rnnt_cfg_.is_tdt())
-        return std::make_unique<TdtGreedyDecoder>(this);
+        return std::make_unique<TdtGreedyDecoder>(this, cfg);
     return std::make_unique<RnntGreedyDecoder>(this, cfg);
 }
 

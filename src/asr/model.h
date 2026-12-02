@@ -210,7 +210,7 @@ class RnntModel final : public AsrModel, public RnntEngine {
         int32_t* token_ids, const float* logit_bias = nullptr) override;
     void joint_tdt_argmax(
         RnntStreamState& state, const float* enc_proj, int joint_dim, int T, int32_t* token_ids,
-        int32_t* duration_ids) override;
+        int32_t* duration_ids, const float* logit_bias = nullptr) override;
     void predict_and_joint_tdt_argmax(
         RnntStreamState& state, int prev_token, int active_bank, const float* enc_proj,
         int joint_dim, int32_t* token_id, int32_t* duration_id) override;

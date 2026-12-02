@@ -116,9 +116,11 @@ class RnntEngine {
     }
 
     // TDT splits the joint output into independent token and duration slices.
+    // logit_bias, when given, holds vocab_size values added to the token slice
+    // only; the duration argmax is unaffected.
     virtual void joint_tdt_argmax(
         RnntStreamState& state, const float* enc_proj, int joint_dim, int T, int32_t* token_ids,
-        int32_t* duration_ids) = 0;
+        int32_t* duration_ids, const float* logit_bias = nullptr) = 0;
 
     // Implementations may fuse this common predictor-plus-scalar-joint path;
     // the default composes the two operations.
@@ -238,12 +240,18 @@ class RnntGreedyDecoder : public Decoder {
 // Token-and-Duration Transducer greedy decoder. Predictor state commits only
 // on non-blank tokens; the independently predicted duration advances the
 // encoder clock and duration zero permits another symbol at the same frame.
+//
+// Word boosting follows RnntGreedyDecoder: blank vs non-blank and the duration
+// are decided on the unboosted joint; when the step emits, a second, biased
+// pass over the token slice picks which non-blank token wins.
 class TdtGreedyDecoder : public Decoder {
    public:
-    explicit TdtGreedyDecoder(RnntEngine* engine);
+    explicit TdtGreedyDecoder(RnntEngine* engine, const DecoderConfig& cfg = DecoderConfig{});
 
     void reset() override;
     void reset_utterance() override;
+    // Build the per-request context-biasing tree from speech_contexts.
+    void set_request_options(const AsrRequestOptions& opts) override;
     std::vector<int> step(const float* enc_out, int d_model, int T, int64_t frame_offset) override;
     int blank_id() const override { return engine_->rnnt_config().blank_id; }
     const std::vector<std::string>& vocab() const override { return engine_->vocab(); }
@@ -271,6 +279,16 @@ class TdtGreedyDecoder : public Decoder {
     std::vector<WordTiming> words_;
     bool cur_open_ = false;
     WordTiming cur_;
+
+    // Word boosting, as in RnntGreedyDecoder.
+    ContextBiasingTree bias_tree_;
+    int bias_node_ = ContextBiasingTree::kRoot;
+    bool bias_on_ = false;
+    float bias_alpha_cfg_ = 1.0f;
+    float bias_eff_alpha_ = 1.0f;
+    float bias_depth_scaling_ = 2.0f;
+    double bias_max_boost_ = 5.0;
+    std::vector<float> bias_scratch_;
 };
 
 }  // namespace nemo_speech::asr

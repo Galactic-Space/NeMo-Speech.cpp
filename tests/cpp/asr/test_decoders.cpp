@@ -334,7 +334,8 @@ class MockRnntEngine : public RnntEngine {
         }
     }
 
-    void joint_tdt_argmax(RnntStreamState&, const float*, int, int, int32_t*, int32_t*) override {
+    void joint_tdt_argmax(
+        RnntStreamState&, const float*, int, int, int32_t*, int32_t*, const float*) override {
         throw std::runtime_error("RNNT mock does not implement TDT");
     }
 
@@ -781,20 +782,44 @@ class MockTdtEngine : public RnntEngine {
         throw std::runtime_error("TDT mock does not implement RNNT argmax");
     }
     void joint_tdt_argmax(
-        RnntStreamState&, const float*, int joint_dim, int T, int32_t* tokens,
-        int32_t* durations) override {
+        RnntStreamState&, const float*, int joint_dim, int T, int32_t* tokens, int32_t* durations,
+        const float* logit_bias) override {
         check(joint_dim == cfg_.joint_dim && T == 1, "tdt: scalar joint shape");
         ++joint_calls;
+        if (logit_bias != nullptr) {
+            // A biased pass: argmax of token_logits + bias. It does not
+            // consume a scripted round, and its duration is ignored.
+            ++biased_calls;
+            int best = 0;
+            for (int v = 1; v < cfg_.vocab_size; ++v) {
+                if (token_logits[v] + logit_bias[v] > token_logits[best] + logit_bias[best])
+                    best = v;
+            }
+            tokens[0] = best;
+            durations[0] = 0;
+            return;
+        }
         const auto next = rounds.empty() ? std::pair<int, int>{cfg_.blank_id, 1} : rounds.front();
         if (!rounds.empty())
             rounds.pop_front();
         tokens[0] = next.first;
         durations[0] = next.second;
     }
+    // Word boosting tokenizes "b" as token 1 and "bc" as tokens 1, 2.
+    std::vector<int> encode_phrase(const std::string& text) const override {
+        if (text == "b")
+            return {1};
+        if (text == "bc")
+            return {1, 2};
+        return {};
+    }
 
     std::deque<std::pair<int, int>> rounds;
+    // Token-slice logits seen by a biased pass (vocab_size, blank last).
+    std::vector<float> token_logits = {1.0f, 0.8f, 0.0f, 2.0f};
     int predictor_calls = 0;
     int joint_calls = 0;
+    int biased_calls = 0;
     int last_prev_token = -1;
 
    private:
@@ -822,6 +847,59 @@ test_tdt_duration_and_state_commit() {
         words.size() == 2 && words[0].start_frame == 10 && words[0].end_frame == 11 &&
             words[1].start_frame == 13 && words[1].end_frame == 15,
         "tdt: token timestamps include predicted span");
+}
+
+void
+test_tdt_word_boosting() {
+    AsrRequestOptions boost_b;
+    boost_b.speech_contexts.push_back({{"b"}, 3.0f});
+
+    // Without boosting, the unboosted token wins and no biased pass runs.
+    {
+        MockTdtEngine eng;
+        TdtGreedyDecoder dec(&eng);
+        dec.set_request_options(AsrRequestOptions{});
+        eng.rounds = {{0, 1}};
+        std::vector<float> enc(2, 0.0f);
+        check(dec.step(enc.data(), 2, 1, 0) == std::vector<int>({0}), "tdt boost: off keeps a");
+        check(eng.biased_calls == 0, "tdt boost: off runs no biased pass");
+    }
+    // Boosting "b" re-ranks a non-blank emission from a (logit 1.0) to b (0.8).
+    {
+        MockTdtEngine eng;
+        TdtGreedyDecoder dec(&eng);
+        dec.set_request_options(boost_b);
+        eng.rounds = {{0, 1}};
+        std::vector<float> enc(2, 0.0f);
+        check(dec.step(enc.data(), 2, 1, 0) == std::vector<int>({1}), "tdt boost: b wins");
+        check(eng.biased_calls == 1, "tdt boost: one biased pass for the emission");
+    }
+    // Boosting never turns blank into a token: blank is decided unboosted, so
+    // no biased pass runs and the blank's duration still advances the clock.
+    {
+        MockTdtEngine eng;
+        TdtGreedyDecoder dec(&eng);
+        dec.set_request_options(boost_b);
+        const int blank = eng.rnnt_config().blank_id;
+        eng.rounds = {{blank, 2}};
+        std::vector<float> enc(2 * 2, 0.0f);
+        check(dec.step(enc.data(), 2, 2, 0).empty(), "tdt boost: blank stays blank");
+        check(eng.biased_calls == 0 && eng.joint_calls == 1, "tdt boost: blank skips the pass");
+    }
+    // The match state advances on emitted tokens: after b, the phrase "bc"
+    // boosts c over a. Without the match, a would win (1.0 vs 0.0).
+    {
+        MockTdtEngine eng;
+        TdtGreedyDecoder dec(&eng);
+        AsrRequestOptions boost_bc;
+        boost_bc.speech_contexts.push_back({{"bc"}, 3.0f});
+        dec.set_request_options(boost_bc);
+        eng.rounds = {{1, 1}, {0, 1}};
+        eng.token_logits = {1.0f, 0.0f, 0.0f, 2.0f};
+        std::vector<float> enc(2 * 2, 0.0f);
+        const auto ids = dec.step(enc.data(), 2, 2, 0);
+        check(ids == std::vector<int>({1, 2}), "tdt boost: phrase continues to c");
+    }
 }
 
 void
@@ -937,6 +1015,7 @@ main() {
     test_eos_flush_word_bounds();
     test_tdt_zero_duration_guard();
     test_tdt_duration_crosses_step_boundary();
+    test_tdt_word_boosting();
     std::fprintf(stdout, g_fail ? "FAILED (%d)\n" : "ALL PASS\n", g_fail);
     return g_fail ? 1 : 0;
 }

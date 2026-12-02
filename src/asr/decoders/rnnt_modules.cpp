@@ -254,9 +254,7 @@ RnntJointModule::build_joint_tail(
         const int64_t T = l.tensor->ne[1];
         const int64_t B = l.tensor->ne[2];
         ggml_runtime::TensorBag out;
-        if (logit_bias != nullptr) {
-            if (cfg_.is_tdt())
-                throw std::runtime_error("TDT joint logit bias is not supported");
+        if (logit_bias != nullptr && !cfg_.is_tdt()) {
             // Bias is [V,1,B] and broadcasts over the T axis of [V,T,B].
             l.tensor = ggml_add(bf_ctx.ctx, l.tensor, logit_bias->tensor);
         }
@@ -280,8 +278,13 @@ RnntJointModule::build_joint_tail(
         auto duration_logits = ggml_view_3d(
             bf_ctx.ctx, l.tensor, duration_count, T, B, l.tensor->nb[1], l.tensor->nb[2],
             static_cast<size_t>(token_count) * l.tensor->nb[0]);
-        token_logits =
-            ggml_reshape_2d(bf_ctx.ctx, ggml_cont(bf_ctx.ctx, token_logits), token_count, T * B);
+        token_logits = ggml_cont(bf_ctx.ctx, token_logits);
+        if (logit_bias != nullptr) {
+            // The bias covers the token classes only ([V,1,B], broadcast over
+            // T); the duration classes stay unbiased.
+            token_logits = ggml_add(bf_ctx.ctx, token_logits, logit_bias->tensor);
+        }
+        token_logits = ggml_reshape_2d(bf_ctx.ctx, token_logits, token_count, T * B);
         duration_logits = ggml_reshape_2d(
             bf_ctx.ctx, ggml_cont(bf_ctx.ctx, duration_logits), duration_count, T * B);
         out.add_tensor(
